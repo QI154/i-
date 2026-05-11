@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>I SEE - 情绪艺术交互系统 (Final Version)</title>
+    <style>
+        :root { --accent-color: #ffffff; }
+        body, html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; font-family: "PingFang SC", "Microsoft YaHei", serif; }
+        
+        /* 1. 2D 引导层 */
+        #intro-layer {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            z-index: 100; background: #000; display: flex;
+            flex-direction: column; justify-content: center; align-items: center;
+            transition: opacity 1.5s ease;
+        }
+        .intro-ui { text-align: center; color: var(--accent-color); pointer-events: none; }
+        .intro-title { font-size: 24px; letter-spacing: 12px; margin-top: 20px; opacity: 0.8; }
+        .intro-hint { font-size: 10px; opacity: 0.4; letter-spacing: 2px; margin-top: 10px; }
+
+        /* 2. UI 覆盖层 */
+        #ui-overlay { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: 150; pointer-events: none; }
+        
+        #emotion-dock {
+            position: absolute; left: 30px; top: 50%; transform: translateY(-50%);
+            display: flex; flex-direction: column; gap: 20px; pointer-events: auto;
+        }
+        .emo-btn { width: 14px; height: 14px; border-radius: 50%; cursor: pointer; border: 1px solid rgba(255,255,255,0.5); transition: 0.3s; }
+        .emo-btn:hover { transform: scale(1.4); }
+
+        #input-container { 
+            position: absolute; bottom: 40px; left: 50%; transform: translateX(-50%); 
+            width: 300px; pointer-events: auto;
+        }
+        #emotion-input {
+            width: 100%; background: transparent; border: none; 
+            border-bottom: 1px solid rgba(255,255,255,0.3);
+            color: #fff; padding: 10px; text-align: center; outline: none;
+            font-size: 16px; letter-spacing: 2px;
+        }
+
+        #memory-ui {
+            position: absolute; top: 20px; right: 20px; color: rgba(255,255,255,0.3);
+            font-size: 10px; text-align: right; letter-spacing: 1px; line-height: 1.6;
+        }
+
+        /* 文字雨画布：始终在最顶层 */
+        #rain-canvas { position: fixed; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 200; }
+    </style>
+</head>
+<body>
+
+    <div id="intro-layer">
+        <canvas id="eye-2d-canvas"></canvas>
+        <div class="intro-ui">
+            <div class="intro-title">I SEE</div>
+            <div class="intro-hint">双击进入内心世界</div>
+        </div>
+    </div>
+
+    <div id="ui-overlay">
+        <div id="memory-ui">MEMORY: [空]</div>
+        <div id="emotion-dock">
+            <div class="emo-btn" style="background: #a51114;" title="愤怒" onclick="updateEmotion('anger')"></div>
+            <div class="emo-btn" style="background: #f17fb2;" title="愉悦" onclick="updateEmotion('joy')"></div>
+            <div class="emo-btn" style="background: #75dbf7;" title="好奇" onclick="updateEmotion('curiosity')"></div>
+            <div class="emo-btn" style="background: #699448;" title="混乱" onclick="updateEmotion('chaos')"></div>
+        </div>
+        <div id="input-container">
+            <input type="text" id="emotion-input" placeholder="输入并回车，开启文字雨...">
+        </div>
+    </div>
+
+    <canvas id="rain-canvas"></canvas>
+    <video id="video-hidden" autoplay playsinline style="display:none;"></video>
+
+    <script src="https://cdn.jsdelivr.net/npm/three@0.152.0/build/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tweenjs/tween.js@18.6.4/dist/tween.umd.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+    <script>
+        let mouse = { x: window.innerWidth/2, y: window.innerHeight/2 };
+        let isStarted = false;
+        let currentHex = 0xffffff;
+        let currentMode = 'curiosity';
+        let emotionHistory = [];
+
+        // --- 1. 2D 引导层 (视线追踪) ---
+        const canvas2d = document.getElementById('eye-2d-canvas');
+        const ctx2d = canvas2d.getContext('2d');
+        canvas2d.width = 400; canvas2d.height = 200;
+
+        function draw2DEye() {
+            if(isStarted) return;
+            ctx2d.clearRect(0, 0, 400, 200);
+            const time = Date.now() * 0.002;
+            const dx = (mouse.x - window.innerWidth / 2) / (window.innerWidth / 2);
+            const dy = (mouse.y - window.innerHeight / 2) / (window.innerHeight / 2);
+            const ox = dx * 25; const oy = dy * 15;
+
+            ctx2d.save();
+            ctx2d.translate(200, 100);
+            ctx2d.strokeStyle = "rgba(255,255,255,0.25)";
+            ctx2d.lineWidth = 2;
+            ctx2d.beginPath();
+            ctx2d.moveTo(-80, 0); ctx2d.bezierCurveTo(-40, -40, 40, -40, 80, 0); ctx2d.bezierCurveTo(40, 40, -40, 40, -80, 0);
+            ctx2d.stroke();
+            ctx2d.fillStyle = "#fff";
+            ctx2d.beginPath(); ctx2d.arc(ox, oy, 25 + Math.sin(time)*2, 0, Math.PI*2); ctx2d.fill();
+            ctx2d.restore();
+            requestAnimationFrame(draw2DEye);
+        }
+        draw2DEye();
+
+        // --- 2. 3D 核心配置 ---
+        let scene, camera, renderer, particleSystem;
+        const pCount = 20000;
+        let pTargets = { gather: [], disperse: [] };
+        let basePositions = new Float32Array(pCount * 3);
+
+        const emotionSchemes = {
+            anger: { main: 0xff4d4f, sub: 0xffa940 },
+            joy: { main: 0xffadd2, sub: 0xfcef9b },
+            curiosity: { main: 0x69c0ff, sub: 0xffffcc },
+            chaos: { main: 0xb7eb8f, sub: 0x9254de }
+        };
+
+        function init3D() {
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 1, 2000);
+            camera.position.z = 500;
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            document.body.appendChild(renderer.domElement);
+
+            const geo = new THREE.BufferGeometry();
+            const pos = new Float32Array(pCount * 3);
+            const colors = new Float32Array(pCount * 3);
+            
+            for(let i=0; i<pCount; i++) {
+                let x = (Math.random()-0.5)*1500, y = (Math.random()-0.5)*1500, z = (Math.random()-0.5)*1500;
+                pos[i*3] = x; pos[i*3+1] = y; pos[i*3+2] = z;
+                basePositions[i*3] = x; basePositions[i*3+1] = y; basePositions[i*3+2] = z;
+                pTargets.disperse.push(new THREE.Vector3(x, y, z));
+
+                let angle = Math.random()*Math.PI*2;
+                let isPupil = (i % 12 === 0);
+                let r = isPupil ? Math.random()*30 : 110 + Math.random()*25;
+                pTargets.gather.push(new THREE.Vector3(Math.cos(angle)*r*1.8, Math.sin(angle)*r, (Math.random()-0.5)*20));
+
+                const color = new THREE.Color(0xffffff);
+                colors[i*3] = color.r; colors[i*3+1] = color.g; colors[i*3+2] = color.b;
+            }
+            geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+            geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            const mat = new THREE.PointsMaterial({ size: 1.8, vertexColors: true, transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending });
+            particleSystem = new THREE.Points(geo, mat);
+            scene.add(particleSystem);
+        }
+
+        // --- 3. 情绪、记忆与文字雨 ---
+        function updateEmotion(emo) {
+            currentMode = emo;
+            const scheme = emotionSchemes[emo];
+            currentHex = scheme.main;
+            
+            const colorAttr = particleSystem.geometry.attributes.color;
+            const mainC = new THREE.Color(scheme.main);
+            const subC = new THREE.Color(scheme.sub);
+
+            for(let i=0; i<pCount; i++) {
+                const targetC = Math.random() > 0.7 ? subC : mainC;
+                new TWEEN.Tween({r: colorAttr.array[i*3], g: colorAttr.array[i*3+1], b: colorAttr.array[i*3+2]})
+                    .to({r: targetC.r, g: targetC.g, b: targetC.b}, 1000)
+                    .onUpdate((obj) => {
+                        colorAttr.array[i*3] = obj.r; colorAttr.array[i*3+1] = obj.g; colorAttr.array[i*3+2] = obj.b;
+                        colorAttr.needsUpdate = true;
+                    }).start();
+            }
+            const emoNames = { anger: '愤怒', joy: '愉悦', curiosity: '好奇', chaos: '混乱' };
+            recordMemory(emoNames[emo]);
+        }
+
+        function recordMemory(name) {
+            emotionHistory.unshift(name);
+            if(emotionHistory.length > 3) emotionHistory.pop();
+            document.getElementById('memory-ui').innerHTML = "RECENT EMOTIONS:<br>" + emotionHistory.join("<br>");
+        }
+
+        // 文字雨系统
+        const rCanvas = document.getElementById('rain-canvas');
+        const rctx = rCanvas.getContext('2d');
+        let drops = [];
+
+        function initRainHandler() {
+            document.getElementById('emotion-input').addEventListener('keypress', e => {
+                if(e.key === 'Enter' && e.target.value) {
+                    const textVal = e.target.value;
+                    for(let i=0; i<12; i++) {
+                        drops.push({ text: textVal, x: Math.random()*window.innerWidth, y: -50, s: 1+Math.random()*2.5, a: 1 });
+                    }
+                    e.target.value = '';
+                }
+            });
+        }
+
+        function runRainRender() {
+            rCanvas.width = window.innerWidth; rCanvas.height = window.innerHeight;
+            rctx.clearRect(0,0, rCanvas.width, rCanvas.height);
+            rctx.font = `24px serif`;
+            drops.forEach((d, i) => {
+                d.y += d.s * 2.5 + 2;
+                d.x += Math.sin(d.y * 0.06 + i) * 2;
+                d.a -= 0.004
+                rctx.fillStyle = `rgba(${(currentHex>>16)&255}, ${(currentHex>>8)&255}, ${currentHex&255}, ${d.a})`;
+                for(let j=0; j<d.text.length; j++) rctx.fillText(d.text[j], d.x, d.y + j * 26);
+                if(d.y > window.innerHeight || d.a <= 0) drops.splice(i, 1);
+            });
+            requestAnimationFrame(runRainRender);
+        }
+
+        // --- 4. 启动与手势逻辑 ---
+        const hands = new Hands({locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`});
+        hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.5 });
+        hands.onResults(res => {
+            if (res.multiHandLandmarks && res.multiHandLandmarks.length > 0) {
+                const lm = res.multiHandLandmarks[0];
+                const d = Math.sqrt(Math.pow(lm[8].x-lm[0].x,2) + Math.pow(lm[8].y-lm[0].y,2));
+                d < 0.25 ? moveParticles('gather') : moveParticles('disperse');
+            }
+        });
+
+        function moveParticles(type) {
+            const arr = particleSystem.geometry.attributes.position.array;
+            const tar = pTargets[type];
+            for(let i=0; i<pCount; i++) {
+                new TWEEN.Tween(basePositions).to({ [i*3]: tar[i].x, [i*3+1]: tar[i].y, [i*3+2]: tar[i].z }, 1000)
+                .easing(TWEEN.Easing.Quadratic.Out).start();
+            }
+        }
+
+        function launch() {
+            if(isStarted) return;
+            isStarted = true;
+            document.getElementById('intro-layer').style.opacity = '0';
+            setTimeout(() => {
+                document.getElementById('intro-layer').style.display = 'none';
+                document.getElementById('ui-overlay').style.display = 'block';
+            }, 1500);
+
+            init3D();
+            initRainHandler(); // 启动输入监听
+            runRainRender();   // 启动文字渲染
+            
+            const cam = new Camera(document.getElementById('video-hidden'), {
+                onFrame: async () => { await hands.send({image: document.getElementById('video-hidden')}); },
+                width: 640, height: 480
+            });
+            cam.start();
+
+            function loop() {
+                TWEEN.update();
+                const time = Date.now() * 0.002;
+                const positions = particleSystem.geometry.attributes.position.array;
+                let sensitivity = currentMode === 'curiosity' ? 0.08 : 0.02;
+
+                for(let i=0; i<pCount; i++) {
+                    let bx = basePositions[i*3], by = basePositions[i*3+1], bz = basePositions[i*3+2];
+                    let ox = 0, oy = 0, oz = 0;
+
+                    if (currentMode === 'joy') {
+                        oy = Math.abs(Math.sin(time * 2 + i * 0.01)) * 25;
+                        if (i % 12 === 0) { bx *= 1.4; by *= 1.4; } 
+                    }
+                    if (currentMode === 'anger') {
+                        ox = (Math.random()-0.5) * 15; oy = (Math.random()-0.5) * 15;
+                    }
+                    if (currentMode === 'chaos') {
+                        ox = Math.sin(time + i) * 15; oz = Math.cos(time + i) * 15;
+                    }
+                    positions[i*3] = bx + ox; positions[i*3+1] = by + oy; positions[i*3+2] = bz + oz;
+                }
+                particleSystem.geometry.attributes.position.needsUpdate = true;
+
+                const targetRotX = (mouse.y - window.innerHeight/2) * 0.0006;
+                const targetRotY = (mouse.x - window.innerWidth/2) * 0.0006;
+                particleSystem.rotation.x = THREE.MathUtils.lerp(particleSystem.rotation.x, targetRotX, sensitivity);
+                particleSystem.rotation.y = THREE.MathUtils.lerp(particleSystem.rotation.y, targetRotY, sensitivity);
+
+                renderer.render(scene, camera);
+                requestAnimationFrame(loop);
+            }
+            loop();
+        }
+
+        window.addEventListener('mousemove', e => { mouse.x = e.clientX; mouse.y = e.clientY; });
+        window.addEventListener('dblclick', launch);
+    </script>
+</body>
+</html>
